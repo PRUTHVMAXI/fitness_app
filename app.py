@@ -1,14 +1,31 @@
 
 import os
-import sqlite3
 from collections import defaultdict
 from datetime import datetime
 
+from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
+from pymongo import MongoClient
+from bson import ObjectId
+from bson.errors import InvalidId
+
+load_dotenv()
 
 app = Flask(__name__)
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+# --------------------------------------------------
+# MONGODB CONFIGURATION
+# --------------------------------------------------
+
+MONGO_URI = os.getenv("MONGO_URI")
+
+if not MONGO_URI:
+    raise ValueError("MONGO_URI is missing from your .env file")
+
+client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+
+db = client["fitness_app"]
+sessions_collection = db["sessions"]
 
 DAYS = [
     "Monday", "Tuesday", "Wednesday", "Thursday",
@@ -16,116 +33,6 @@ DAYS = [
 ]
 
 INTENSITIES = ["Low", "Medium", "High"]
-
-DEFAULT_SESSIONS = [
-    ("Monday", "06:00", "07:00", "Strength Foundation", "Upper Body", "Push movements, light progressive overload.", "High"),
-    ("Tuesday", "06:30", "07:15", "Cardio Builder", "HIIT Run", "Keep sprint intervals sharp and recover fully.", "Medium"),
-    ("Wednesday", "07:00", "07:45", "Mobility Reset", "Yoga Flow", "Prioritize hips, thoracic spine, and breathing.", "Low"),
-    ("Thursday", "06:00", "07:00", "Power Session", "Lower Body", "Drive through the heels and control the descent.", "High"),
-    ("Friday", "06:30", "07:20", "Core and Conditioning", "Circuit", "Move continuously and keep rest tight.", "Medium"),
-    ("Saturday", "08:00", "09:00", "Endurance Day", "Cycling", "Stay in a sustainable zone for the first half.", "Medium"),
-    ("Sunday", "08:30", "09:00", "Recovery Walk", "Active Recovery", "Keep it easy and use the session to reset.", "Low"),
-]
-
-
-# --------------------------------------------------
-# DATABASE CONNECTION
-# --------------------------------------------------
-
-def is_postgres():
-    return bool(DATABASE_URL)
-
-
-def get_connection():
-    if is_postgres():
-        import psycopg
-        from psycopg.rows import dict_row
-
-        database_url = DATABASE_URL
-
-        if database_url.startswith("postgres://"):
-            database_url = database_url.replace(
-                "postgres://",
-                "postgresql://",
-                1
-            )
-
-        return psycopg.connect(
-            database_url,
-            row_factory=dict_row
-        )
-
-    conn = sqlite3.connect("database.db")
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def execute_query(conn, query, params=()):
-    if is_postgres():
-        query = query.replace("?", "%s")
-
-    return conn.execute(query, params)
-
-
-# --------------------------------------------------
-# INITIALIZE DATABASE
-# --------------------------------------------------
-
-def init_db():
-    conn = get_connection()
-
-    if is_postgres():
-        create_table = """
-            CREATE TABLE IF NOT EXISTS sessions (
-                id BIGSERIAL PRIMARY KEY,
-                day_name TEXT NOT NULL,
-                start_time TEXT NOT NULL,
-                end_time TEXT NOT NULL,
-                title TEXT NOT NULL,
-                focus TEXT NOT NULL,
-                coach_tip TEXT NOT NULL,
-                intensity TEXT NOT NULL,
-                completed INTEGER NOT NULL DEFAULT 0
-            )
-        """
-    else:
-        create_table = """
-            CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                day_name TEXT NOT NULL,
-                start_time TEXT NOT NULL,
-                end_time TEXT NOT NULL,
-                title TEXT NOT NULL,
-                focus TEXT NOT NULL,
-                coach_tip TEXT NOT NULL,
-                intensity TEXT NOT NULL,
-                completed INTEGER NOT NULL DEFAULT 0
-            )
-        """
-
-    conn.execute(create_table)
-
-    count = execute_query(
-        conn,
-        "SELECT COUNT(*) AS count FROM sessions"
-    ).fetchone()["count"]
-
-    if count == 0:
-        for session in DEFAULT_SESSIONS:
-            execute_query(
-                conn,
-                """
-                INSERT INTO sessions (
-                    day_name, start_time, end_time,
-                    title, focus, coach_tip, intensity
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                session
-            )
-
-    conn.commit()
-    conn.close()
 
 
 # --------------------------------------------------
@@ -145,48 +52,38 @@ def is_valid_time(value):
 # --------------------------------------------------
 
 def fetch_schedule():
-    conn = get_connection()
-
-    rows = execute_query(
-        conn,
-        """
-        SELECT
-            id, day_name, start_time, end_time,
-            title, focus, coach_tip, intensity, completed
-        FROM sessions
-        ORDER BY
-            CASE day_name
-                WHEN 'Monday' THEN 1
-                WHEN 'Tuesday' THEN 2
-                WHEN 'Wednesday' THEN 3
-                WHEN 'Thursday' THEN 4
-                WHEN 'Friday' THEN 5
-                WHEN 'Saturday' THEN 6
-                WHEN 'Sunday' THEN 7
-                ELSE 8
-            END,
-            start_time
-        """
-    ).fetchall()
-
-    conn.close()
-
     grouped = defaultdict(list)
 
     for day in DAYS:
         grouped[day] = []
 
+    rows = list(sessions_collection.find({}))
+
+    day_order = {day: index for index, day in enumerate(DAYS)}
+
+    rows.sort(
+        key=lambda row: (
+            day_order.get(row.get("day_name"), 99),
+            row.get("start_time", "")
+        )
+    )
+
     for row in rows:
-        grouped[row["day_name"]].append({
-            "id": row["id"],
-            "day": row["day_name"],
+        day_name = row.get("day_name")
+
+        if day_name not in DAYS:
+            continue
+
+        grouped[day_name].append({
+            "id": str(row["_id"]),
+            "day": day_name,
             "start_time": row["start_time"],
             "end_time": row["end_time"],
             "title": row["title"],
             "focus": row["focus"],
             "coach_tip": row["coach_tip"],
             "intensity": row["intensity"],
-            "completed": bool(row["completed"])
+            "completed": bool(row.get("completed", False))
         })
 
     return dict(grouped)
@@ -256,25 +153,16 @@ def add_session():
             "error": "End time must be later than start time."
         }), 400
 
-    conn = get_connection()
-
-    execute_query(
-        conn,
-        """
-        INSERT INTO sessions (
-            day_name, start_time, end_time,
-            title, focus, coach_tip, intensity
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            day, start_time, end_time,
-            title, focus, coach_tip, intensity
-        )
-    )
-
-    conn.commit()
-    conn.close()
+    sessions_collection.insert_one({
+        "day_name": day,
+        "start_time": start_time,
+        "end_time": end_time,
+        "title": title,
+        "focus": focus,
+        "coach_tip": coach_tip,
+        "intensity": intensity,
+        "completed": False
+    })
 
     return jsonify({
         "message": "Session added successfully.",
@@ -286,34 +174,29 @@ def add_session():
 # TOGGLE SESSION COMPLETION
 # --------------------------------------------------
 
-@app.route("/sessions/<int:session_id>/toggle", methods=["POST"])
+@app.route("/sessions/<session_id>/toggle", methods=["POST"])
 def toggle_session(session_id):
-    conn = get_connection()
 
-    session = execute_query(
-        conn,
-        "SELECT completed FROM sessions WHERE id = ?",
-        (session_id,)
-    ).fetchone()
+    try:
+        mongo_id = ObjectId(session_id)
+    except (InvalidId, TypeError):
+        return jsonify({"error": "Invalid session ID."}), 400
+
+    session = sessions_collection.find_one({"_id": mongo_id})
 
     if session is None:
-        conn.close()
         return jsonify({"error": "Session not found."}), 404
 
-    updated_status = 0 if session["completed"] else 1
+    updated_status = not bool(session.get("completed", False))
 
-    execute_query(
-        conn,
-        "UPDATE sessions SET completed = ? WHERE id = ?",
-        (updated_status, session_id)
+    sessions_collection.update_one(
+        {"_id": mongo_id},
+        {"$set": {"completed": updated_status}}
     )
-
-    conn.commit()
-    conn.close()
 
     return jsonify({
         "message": "Session updated successfully.",
-        "completed": bool(updated_status),
+        "completed": updated_status,
         "schedule": fetch_schedule()
     })
 
@@ -322,7 +205,5 @@ def toggle_session(session_id):
 # START APPLICATION
 # --------------------------------------------------
 
-init_db()
-
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)
